@@ -626,20 +626,45 @@ class Music(commands.Cog):
         await self.resume_sessions()
 
     async def load_queues_from_db(self):
-        """Loads all guild queues from the database into memory on startup."""
+        """
+        Loads all guild queues from the database into memory on startup.
+
+        Every step here is per-song and logged. One unreadable entry used to abort
+        the whole restore, leaving a silently truncated queue — and taking the
+        volume load and session resume down with it, since this runs in a bare
+        task. A queue that comes back short now says so in the log.
+        """
+        stored: dict[int, list] = {}
         async with aiosqlite.connect(self.db_path) as db:
             async with db.execute("SELECT guild_id, queue_data FROM queues") as cursor:
-                async for row in cursor:
-                    guild_id, queue_json = row
-                    guild = self.bot.get_guild(guild_id)
-                    if not guild: continue # Skip if the bot is no longer in this guild.
-                    queue_data = json.loads(queue_json)
-                    self.queues[guild_id] = []
-                    for song_dict in queue_data:
-                        # Reconstruct the requester Member object from the stored ID.
-                        requester = guild.get_member(song_dict['requester_id']) or self.bot.user
-                        self.queues[guild_id].append(Song(song_dict, requester))
-        log.info("Queues loaded from database.")
+                async for guild_id, queue_json in cursor:
+                    try:
+                        stored[guild_id] = json.loads(queue_json)
+                    except (TypeError, ValueError):
+                        log.exception("Unreadable saved queue for guild %s", guild_id)
+
+        total = 0
+        for guild_id, song_dicts in stored.items():
+            guild = self.bot.get_guild(guild_id)
+            if not guild:
+                log.warning("Skipping %d saved songs for guild %s: no longer a member",
+                            len(song_dicts), guild_id)
+                continue
+            queue = []
+            for song_dict in song_dicts:
+                try:
+                    # Reconstruct the requester Member object from the stored ID.
+                    requester = guild.get_member(song_dict['requester_id']) or self.bot.user
+                    queue.append(Song(song_dict, requester))
+                except Exception:
+                    log.exception("Dropping an unreadable saved song in guild %s", guild_id)
+            if len(queue) != len(song_dicts):
+                log.warning("Restored only %d of %d saved songs for guild %s",
+                            len(queue), len(song_dicts), guild_id)
+            self.queues[guild_id] = queue
+            total += len(queue)
+        log.info("Queues loaded from database: %d songs across %d guild(s)",
+                 total, len(self.queues))
 
     async def load_volumes_from_db(self):
         """Loads all guild volume settings from the database into memory on startup."""
