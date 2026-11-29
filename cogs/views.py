@@ -11,6 +11,40 @@ import urllib.parse
 
 import discord
 
+# Discord rejects the whole message if any one embed field value is longer than
+# this, so a queue page has to budget its characters rather than hope they fit.
+# Measured against the Juice WRLD catalogue, five queued tracks average 991
+# characters and peak at 1678, because a playable URL there is the audio file's
+# own path rather than a short video id.
+FIELD_VALUE_LIMIT = 1024
+# Below this a trimmed name says nothing useful, so the link is dropped instead,
+# winning back the characters its URL was costing.
+MIN_TITLE_CHARS = 24
+
+
+def _shorten(text: str, limit: int) -> str:
+    """Trims text to `limit` characters, marking where it was cut."""
+    if len(text) <= limit:
+        return text
+    return text[:max(limit - 1, 0)].rstrip() + "…"
+
+
+def _song_link(title: str, url: str, limit: int) -> str:
+    """
+    Renders one song as markdown that fits inside `limit` characters.
+
+    A URL cannot be shortened without breaking the link, so a long one is dropped
+    in favour of showing the name: knowing which song is queued matters more than
+    being able to click it. Escaping also stops a title containing asterisks or
+    underscores from styling the rest of the line.
+    """
+    title = discord.utils.escape_markdown(title or "Untitled")
+    if url:
+        overhead = len("[]()") + len(url)
+        if limit - overhead >= MIN_TITLE_CHARS:
+            return f"[{_shorten(title, limit - overhead)}]({url})"
+    return _shorten(title, limit)
+
 
 class PlayerControls(discord.ui.View):
     """
@@ -182,7 +216,9 @@ class QueuePaginator(discord.ui.View):
         """Constructs the embed for the current page of the queue."""
         embed = discord.Embed(title="🎵 Music Queue", color=discord.Color.purple())
         if self.now_playing:
-            embed.add_field(name="Now Playing", value=f"[{self.now_playing.title}]({self.now_playing.url})", inline=False)
+            embed.add_field(name="Now Playing", inline=False,
+                            value=_song_link(self.now_playing.title,
+                                             self.now_playing.url, FIELD_VALUE_LIMIT))
             if self.now_playing.thumbnail:
                 embed.set_thumbnail(url=self.now_playing.thumbnail)
         else:
@@ -192,14 +228,26 @@ class QueuePaginator(discord.ui.View):
         start_index = self.current_page * self.songs_per_page
         end_index = start_index + self.songs_per_page
         if self.queue:
-            upcoming_list = ""
-            for i, song in enumerate(self.queue[start_index:end_index], start=start_index):
-                if song.url:
-                    upcoming_list += f"**{i + 1}.** [{discord.utils.escape_markdown(song.title)}]({song.url})\n"
-                else:
-                    upcoming_list += f"**{i + 1}.** {discord.utils.escape_markdown(song.title)}\n"
-            if upcoming_list:
-                embed.add_field(name="Up Next", value=upcoming_list, inline=False)
+            page = self.queue[start_index:end_index]
+            # Each song spends what is left after holding back the minimum every
+            # song still to come needs. Splitting the field evenly instead would
+            # cost a typical catalogue page all five of its links for the sake of
+            # a few characters, while an equal share still is not enough for the
+            # longest paths — this way the slack goes where it is wanted. Nothing
+            # is ever dropped: pagination is by index, so a song squeezed off its
+            # page cannot be reached from any other.
+            prefixes = [f"**{start_index + offset + 1}.** " for offset in range(len(page))]
+            # Each line also costs the newline that joins it to the next.
+            reserves = [len(prefix) + MIN_TITLE_CHARS + 1 for prefix in prefixes]
+            remaining = FIELD_VALUE_LIMIT
+            lines = []
+            for offset, song in enumerate(page):
+                prefix = prefixes[offset]
+                allowance = remaining - sum(reserves[offset + 1:]) - len(prefix) - 1
+                lines.append(prefix + _song_link(song.title, song.url, allowance))
+                remaining -= len(lines[-1]) + 1
+            if lines:
+                embed.add_field(name="Up Next", value="\n".join(lines), inline=False)
 
         footer_text = f"{len(self.queue)} songs in queue"
         if self.total_pages > 0:
