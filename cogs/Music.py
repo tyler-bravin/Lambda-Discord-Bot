@@ -46,6 +46,7 @@ from cogs.sources import (
     resolve_query,
     upgrade_ytdlp_blocking,
 )
+from cogs.buffered_audio import buffered
 from cogs.lyrics import fetch_lyrics, strip_timestamps
 from cogs.views import LoopControlsView, PlayerControls, QueuePaginator
 
@@ -102,7 +103,10 @@ class YTDLSource(discord.PCMVolumeTransformer):
         ``Popen.returncode`` stays ``None`` until the process is reaped, so this
         polls rather than reading the attribute directly.
         """
-        process = getattr(self.original, '_process', None)
+        source = self.original
+        # The read-ahead buffer sits between this transformer and FFmpeg.
+        source = getattr(source, 'source', source)
+        process = getattr(source, '_process', None)
         if process is None:
             return None
         try:
@@ -162,7 +166,10 @@ class YTDLSource(discord.PCMVolumeTransformer):
     async def _create(cls, filename, data, *, volume, seek, audio_filter=None):
         await cls._wait_until_available(data)
         options = cls._ffmpeg_options(seek, data.get('http_headers'), audio_filter)
-        return cls(discord.FFmpegPCMAudio(filename, **options), data=data, volume=volume)
+        # Read ahead of playback so an HTTPS reconnect mid-track is absorbed instead
+        # of stalling the stream and then being raced through (see buffered_audio).
+        source = await buffered(discord.FFmpegPCMAudio(filename, **options))
+        return cls(source, data=data, volume=volume)
 
     @classmethod
     async def from_data(cls, data, *, volume=0.5, seek=0, audio_filter=None):
