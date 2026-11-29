@@ -51,6 +51,8 @@ def music_cog(mock_bot):
         # Stub the session-persistence DB writes so tests don't touch sqlite.
         cog.save_session = AsyncMock()
         cog.clear_session = AsyncMock()
+        cog.save_now_playing = AsyncMock()
+        cog.clear_now_playing = AsyncMock()
         return cog
 
 @pytest.fixture
