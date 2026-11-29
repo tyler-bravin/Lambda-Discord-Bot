@@ -530,7 +530,7 @@ class Music(commands.Cog):
         # Reset all state for the guild to ensure a fresh start next time.
         self.loop_states.pop(guild_id, None)
         self.song_start_times.pop(guild_id, None)
-        self.current_song.pop(guild_id, None)
+        await self._set_current_song(guild_id, None)
         self.autoplay_enabled.pop(guild_id, None)
         self.voice_clients.pop(guild_id, None)
         self.inactive_since.pop(guild_id, None)
@@ -618,6 +618,10 @@ class Music(commands.Cog):
                              '(guild_id INTEGER PRIMARY KEY, voice_channel_id INTEGER NOT NULL, text_channel_id INTEGER NOT NULL)')
             # Caches "search text -> resolved YouTube video metadata" so repeated
             # songs skip the YouTube search step.
+            # The song being played has already been popped off the queue, so it
+            # lives nowhere else and a restart would drop it (see save_now_playing).
+            await db.execute('CREATE TABLE IF NOT EXISTS now_playing '
+                             '(guild_id INTEGER PRIMARY KEY, song_data TEXT NOT NULL)')
             await db.execute('CREATE TABLE IF NOT EXISTS search_cache '
                              '(query TEXT PRIMARY KEY, data TEXT NOT NULL, cached_at INTEGER NOT NULL)')
             await db.commit()
@@ -642,6 +646,14 @@ class Music(commands.Cog):
                         stored[guild_id] = json.loads(queue_json)
                     except (TypeError, ValueError):
                         log.exception("Unreadable saved queue for guild %s", guild_id)
+            # The playing song was already off the queue when the queue was saved,
+            # so it goes back at the front rather than being lost to the restart.
+            async with db.execute("SELECT guild_id, song_data FROM now_playing") as cursor:
+                async for guild_id, song_json in cursor:
+                    try:
+                        stored.setdefault(guild_id, []).insert(0, json.loads(song_json))
+                    except (TypeError, ValueError):
+                        log.exception("Unreadable interrupted song for guild %s", guild_id)
 
         total = 0
         for guild_id, song_dicts in stored.items():
@@ -687,6 +699,41 @@ class Music(commands.Cog):
                 queue_json = json.dumps(queue_data)
                 await db.execute("INSERT OR REPLACE INTO queues (guild_id, queue_data) VALUES (?, ?)", (guild_id, queue_json))
             await db.commit()
+
+    async def save_now_playing(self, guild_id: int, song):
+        """
+        Persists the song being played so a restart resumes it.
+
+        ``play_next`` pops a song off the queue before saving that queue, so the
+        saved queue begins at the *next* song. Without this record the song that a
+        redeploy interrupts is never heard — it is gone from the queue and the
+        in-memory ``current_song`` dies with the process.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("INSERT OR REPLACE INTO now_playing (guild_id, song_data) VALUES (?, ?)",
+                             (guild_id, json.dumps(song.to_dict())))
+            await db.commit()
+
+    async def clear_now_playing(self, guild_id: int):
+        """Forgets the interrupted song, once it is finished or back in the queue."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("DELETE FROM now_playing WHERE guild_id = ?", (guild_id,))
+            await db.commit()
+
+    async def _set_current_song(self, guild_id: int, song):
+        """
+        Records, or with ``None`` clears, the song being played — in memory and on disk.
+
+        Both halves belong together: the playing song exists nowhere else, so any
+        path that forgets it in memory has to forget it on disk too, or a restart
+        resurrects a song that was stopped.
+        """
+        if song is None:
+            self.current_song.pop(guild_id, None)
+            await self.clear_now_playing(guild_id)
+        else:
+            self.current_song[guild_id] = song
+            await self.save_now_playing(guild_id, song)
 
     async def save_volume_to_db(self, guild_id: int, volume: int):
         """Saves a guild's volume setting to the database."""
@@ -906,7 +953,7 @@ class Music(commands.Cog):
         # The stale 'Now Playing' message and its dead controls go, and the song is
         # no longer current — it's back at the front of the queue.
         await self._cleanup_player_message(guild_id)
-        self.current_song.pop(guild_id, None)
+        await self._set_current_song(guild_id, None)
         # Deliberately *not* arming the inactivity timer: _handle_disconnect clears
         # the queue and saves the empty one, which would bin in two minutes exactly
         # what this method just preserved. The bot waits in the channel instead.
@@ -1077,7 +1124,7 @@ class Music(commands.Cog):
                 # This can happen if the bot disconnects while trying to play.
                 return
 
-            self.current_song[guild_id] = next_song
+            await self._set_current_song(guild_id, next_song)
             self.song_start_times[guild_id] = time.time()
 
             # --- Critical state first: these must happen even if the cosmetic
@@ -1105,7 +1152,7 @@ class Music(commands.Cog):
 
             # If the queue is empty, reset presence and mark the bot as inactive for auto-disconnection.
             self.song_start_times.pop(guild_id, None)
-            self.current_song.pop(guild_id, None)
+            await self._set_current_song(guild_id, None)
             # Nothing left to resume, so forget the saved session.
             await self.clear_session(guild_id)
             await self.bot.change_presence(activity=discord.Activity(type=discord.ActivityType.listening, name=f"{self.bot.command_prefix}play"))
@@ -1584,7 +1631,7 @@ class Music(commands.Cog):
             self.seek_in_progress.discard(guild_id)
             return False
 
-        self.current_song[guild_id] = song
+        await self._set_current_song(guild_id, song)
         # Back-date the start time so the nowplaying progress bar stays accurate.
         self.song_start_times[guild_id] = time.time() - seconds
         return True
@@ -1849,10 +1896,12 @@ class Music(commands.Cog):
         # The core stopping logic is now merged here for consistency.
         self.queues[guild.id] = []
         self.loop_states.pop(guild.id, None)
-        # Stop means stop: don't let autoplay resurrect the queue.
+        # Stop means stop: don't let autoplay resurrect the queue, and don't let a
+        # restart resurrect the song that was stopped.
         self.autoplay_enabled.pop(guild.id, None)
         self.playback_failures.pop(guild.id, None)
         await self.save_queue_to_db(guild.id)
+        await self._set_current_song(guild.id, None)
         if vc.is_playing() or vc.is_paused():
             vc.stop()
         await self._cleanup_player_message(guild.id)
@@ -2122,6 +2171,7 @@ class Music(commands.Cog):
         self.autoplay_enabled.pop(gid, None)
         self.playback_failures.pop(gid, None)
         await self.save_queue_to_db(gid)
+        await self._set_current_song(gid, None)
         vc = guild.voice_client
         if vc and (vc.is_playing() or vc.is_paused()):
             vc.stop()
