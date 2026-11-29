@@ -83,16 +83,40 @@ ytdl_format_options = {
     'socket_timeout': 15,
 }
 
+# Which YouTube player clients to resolve streams with, best first.
+#
+# YouTube restricts its clients differently and changes which ones it serves to a
+# given host without notice. A restricted client still hands back a perfectly
+# well-formed URL — correct audio-only itag, correct `ip=` — which the CDN then
+# refuses with 403 the moment FFmpeg opens it, so the failure only shows up at
+# playback. yt-dlp's own default order picks `tv` first wherever a PO token
+# provider makes it viable, and that is one of the most heavily restricted.
+#
+# Order matters: the first client that yields a playable format wins. An entry
+# yt-dlp doesn't recognise is skipped with a warning rather than failing, so newer
+# client names are safe to list here.
+YOUTUBE_PLAYER_CLIENTS = [
+    client.strip() for client in os.getenv(
+        "YTDLP_PLAYER_CLIENTS", "visionos,tv_simply,ios,android_vr,mweb").split(",")
+    if client.strip()
+]
+
 # Optional PO token provider (bgutil-ytdlp-pot-provider sidecar). This is what
 # lets YouTube playback keep working headlessly without any cookies for normal
 # videos — it answers YouTube's "confirm you're not a bot" attestation checks.
 # Added to the base options so it applies to both the plain and cookied instances.
+_extractor_args = {}
+if YOUTUBE_PLAYER_CLIENTS:
+    _extractor_args['youtube'] = {'player_client': list(YOUTUBE_PLAYER_CLIENTS)}
+    log.info("YouTube player clients (in order): %s", ", ".join(YOUTUBE_PLAYER_CLIENTS))
+
 _pot_provider_url = os.getenv("POT_PROVIDER_URL")
 if _pot_provider_url:
-    ytdl_format_options['extractor_args'] = {
-        'youtubepot-bgutilhttp': {'base_url': [_pot_provider_url]},
-    }
+    _extractor_args['youtubepot-bgutilhttp'] = {'base_url': [_pot_provider_url]}
     log.info("Using PO token provider at %s", _pot_provider_url)
+
+if _extractor_args:
+    ytdl_format_options['extractor_args'] = _extractor_args
 
 # Cookies are deliberately kept OUT of the main options. A logged-in YouTube
 # session is served SABR-only streaming formats that yt-dlp can't play, so using
@@ -188,7 +212,23 @@ def _cookied_search_first_url(query: str) -> Optional[str]:
         return None
 
 
-def extract_info_blocking(query: str, download: bool = False) -> dict:
+def create_ytdl_for_clients(clients) -> yt_dlp.YoutubeDL:
+    """
+    A YoutubeDL that resolves with specific YouTube player clients.
+
+    Used to re-resolve a stream that failed to play: the default client produced a
+    URL the CDN refused, so repeating the extraction unchanged just reproduces it.
+    """
+    options = dict(ytdl_format_options)
+    options['extractor_args'] = {
+        **(ytdl_format_options.get('extractor_args') or {}),
+        'youtube': {'player_client': list(clients)},
+    }
+    return yt_dlp.YoutubeDL(options)
+
+
+def extract_info_blocking(query: str, download: bool = False,
+                          player_clients=None) -> dict:
     """
     Thread-safe yt-dlp extraction. Blocking — run in an executor.
 
@@ -197,17 +237,25 @@ def extract_info_blocking(query: str, download: bool = False) -> dict:
     song. Cookies are used only as a fallback — when a plain *text* search finds
     nothing (YouTube's safe-search hiding explicit results) we re-run the search
     with cookies to discover the video, then resolve its stream cookie-free.
+
+    ``player_clients`` overrides YOUTUBE_PLAYER_CLIENTS for this one extraction,
+    which is how a retry reaches a different client than the one that just failed.
     """
     global _plain_ytdl
     with _ytdl_lock:
-        if _plain_ytdl is None:
-            _plain_ytdl = create_ytdl()
-        data = _plain_ytdl.extract_info(query, download=download)
+        if player_clients:
+            # Not cached: a forced-client instance is only used on the retry path.
+            ydl = create_ytdl_for_clients(player_clients)
+        else:
+            if _plain_ytdl is None:
+                _plain_ytdl = create_ytdl()
+            ydl = _plain_ytdl
+        data = ydl.extract_info(query, download=download)
 
         if not _is_url(query) and not _has_results(data) and _cookied_search_options:
             url = _cookied_search_first_url(query)
             if url:
-                data = _plain_ytdl.extract_info(url, download=download)
+                data = ydl.extract_info(url, download=download)
         return data
 
 

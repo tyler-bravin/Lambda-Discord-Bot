@@ -37,6 +37,7 @@ from spotipy.oauth2 import SpotifyClientCredentials
 
 from cogs.sources import (
     DATA_DIR,
+    YOUTUBE_PLAYER_CLIENTS,
     Song,
     create_ytdl,
     extract_flat_playlist_blocking,
@@ -49,6 +50,11 @@ from cogs.lyrics import fetch_lyrics, strip_timestamps
 from cogs.views import LoopControlsView, PlayerControls, QueuePaginator
 
 log = logging.getLogger(__name__)
+
+# The clients a retry re-resolves through: everything after the preferred one,
+# which is the one that just handed us an unplayable stream. Empty when only one
+# client is configured, in which case the retry behaves as it always did.
+FALLBACK_PLAYER_CLIENTS = YOUTUBE_PLAYER_CLIENTS[1:]
 
 
 class ResumeContext:
@@ -169,14 +175,18 @@ class YTDLSource(discord.PCMVolumeTransformer):
 
     @classmethod
     async def from_url(cls, url, *, loop=None, stream=False, requester=None, volume=0.5, seek=0,
-                       audio_filter=None):
+                       audio_filter=None, player_clients=None):
         """
         Creates a YTDLSource by fetching info from a URL.
         The blocking `extract_info` call runs in an executor to avoid stalling the
         bot's event loop.
+
+        ``player_clients`` forces specific YouTube player clients, used on a retry
+        so it doesn't resolve through the same restricted client that just failed.
         """
         loop = loop or asyncio.get_running_loop()
-        data = await loop.run_in_executor(None, lambda: extract_info_blocking(url, download=not stream))
+        data = await loop.run_in_executor(None, lambda: extract_info_blocking(
+            url, download=not stream, player_clients=player_clients))
 
         if 'entries' in data:
             data = data['entries'][0]
@@ -997,6 +1007,10 @@ class Music(commands.Cog):
             stream_fresh = self._song_has_fresh_stream(next_song)
 
             audio_filter = self._filtergraph(guild_id)
+            # A song that already failed once is re-resolved through the fallback
+            # clients: the default one handed us a URL the CDN refused, so asking
+            # it again would only reproduce the same 403.
+            retry_clients = FALLBACK_PLAYER_CLIENTS if next_song.playback_retried else None
 
             player = None
             try:
@@ -1008,7 +1022,7 @@ class Music(commands.Cog):
                     player = await YTDLSource.from_url(
                         next_song.url, loop=self.bot.loop, stream=True,
                         requester=next_song.requester, volume=volume,
-                        audio_filter=audio_filter
+                        audio_filter=audio_filter, player_clients=retry_clients
                     )
             except Exception:
                 log.exception("Failed to create player for %r", next_song.title)
@@ -1018,7 +1032,7 @@ class Music(commands.Cog):
                         player = await YTDLSource.from_url(
                             next_song.url, loop=self.bot.loop, stream=True,
                             requester=next_song.requester, volume=volume,
-                            audio_filter=audio_filter
+                            audio_filter=audio_filter, player_clients=retry_clients
                         )
                     except Exception:
                         log.exception("Retry with fresh extraction also failed for %r", next_song.title)

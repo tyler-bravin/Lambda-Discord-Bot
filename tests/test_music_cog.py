@@ -7,7 +7,9 @@ import time
 import discord
 
 # Assuming your music cog is in cogs/Music.py
-from cogs.Music import Music, YTDLSource, Song, PlayerControls, QueuePaginator
+from cogs.Music import (FALLBACK_PLAYER_CLIENTS, Music, PlayerControls, QueuePaginator,
+                        Song, YTDLSource)
+from cogs.sources import YOUTUBE_PLAYER_CLIENTS
 from cogs.sources import Resolution
 
 # --- Test Data ---
@@ -1636,3 +1638,47 @@ async def test_disconnecting_clears_the_run(music_cog, mock_ctx):
     await music_cog._handle_disconnect(vc)
 
     assert guild_id not in music_cog.playback_failures
+
+
+# --- Retrying through a different player client ---
+
+async def _play_next_resolving(music_cog, mock_ctx, song, player):
+    """Runs play_next down the re-extraction path and returns the from_url mock."""
+    music_cog.queues[mock_ctx.guild.id] = [song]
+    mock_ctx.guild.voice_client = MagicMock()
+    mock_ctx.guild.voice_client.is_connected.return_value = True
+    with patch('cogs.Music.YTDLSource.from_url', new_callable=AsyncMock) as from_url:
+        from_url.return_value = player
+        await music_cog.play_next(mock_ctx)
+    return from_url
+
+
+@pytest.mark.asyncio
+async def test_a_first_attempt_uses_the_preferred_clients(music_cog, mock_ctx, mock_player):
+    song = Song({k: v for k, v in full_song_data.items() if k != 'url'}, MagicMock())
+
+    from_url = await _play_next_resolving(music_cog, mock_ctx, song, mock_player)
+
+    assert from_url.await_args.kwargs['player_clients'] is None
+
+
+@pytest.mark.asyncio
+async def test_a_retry_resolves_through_the_fallback_clients(music_cog, mock_ctx, mock_player):
+    """
+    The default client handed back a URL the CDN refused, so re-extracting
+    unchanged reproduces the same 403 — which is what the original logs showed.
+    """
+    song = Song({k: v for k, v in full_song_data.items() if k != 'url'}, MagicMock())
+    song.playback_retried = True
+
+    from_url = await _play_next_resolving(music_cog, mock_ctx, song, mock_player)
+
+    clients = from_url.await_args.kwargs['player_clients']
+    assert clients == FALLBACK_PLAYER_CLIENTS
+    assert clients, "a retry with no alternative client is just the same request again"
+
+
+def test_the_fallback_list_excludes_the_preferred_client():
+    """It is the one that just failed, so retrying through it is pointless."""
+    assert FALLBACK_PLAYER_CLIENTS == YOUTUBE_PLAYER_CLIENTS[1:]
+    assert YOUTUBE_PLAYER_CLIENTS[0] not in FALLBACK_PLAYER_CLIENTS
