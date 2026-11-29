@@ -131,6 +131,7 @@ docker compose up -d --build
 | `YTDLP_COOKIES` | | `$DATA_DIR/cookies.txt` | Explicit path to a Netscape-format YouTube cookies file. |
 | `YTDLP_COOKIES_FROM_BROWSER` | | — | Read cookies from a local browser profile, e.g. `chrome` or `firefox:ProfileName`. Only for running the bot **outside** Docker, on a machine with a logged-in browser. |
 | `POT_PROVIDER_URL` | | — (set in compose) | URL of the bgutil PO token provider sidecar. |
+| `YTDLP_PLAYER_CLIENTS` | | `visionos,tv_simply,ios,android_vr,mweb` | YouTube player clients to resolve streams with, best first. Change this if playback starts 403ing (see below). |
 | `JUICEWRLD_API_BASE` | | `https://juicewrldapi.com` | Base URL of the Juice WRLD API, for pointing at a mirror. |
 
 ### How yt-dlp is kept working 24/7
@@ -141,6 +142,22 @@ YouTube frequently changes its player in ways that break older yt-dlp releases, 
 - **writes rotated cookies back** to `cookies.txt` after every request, so an exported cookie file stays valid indefinitely instead of needing to be re-exported by hand.
 
 A Docker `HEALTHCHECK` also reports the container unhealthy if the bot loses its Discord connection for more than ~90 seconds.
+
+### If every stream suddenly 403s
+YouTube serves its player clients differently per host and changes which ones work
+without notice. A restricted client still returns a perfectly well-formed URL — right
+audio-only format, right IP — which the CDN then refuses the moment FFmpeg opens it, so
+the problem only ever shows up as playback failures rather than extraction errors.
+
+yt-dlp's own default picks `tv` (TVHTML5) first wherever a PO token provider makes it
+viable, and that is among the most heavily restricted. `YTDLP_PLAYER_CLIENTS` sets the
+order instead, and a retry re-resolves through the *next* client rather than repeating
+the one that just failed. A client name yt-dlp doesn't recognise is skipped with a
+warning, so newer names are safe to put first.
+
+To find which clients work from your host, force each in turn and fetch the URL it
+returns — whichever gives `206` is playable, and `403` means that client is restricted
+for you.
 
 ### When streams fail anyway
 A broken stream is detected from FFmpeg's exit status and retried once from a fresh
