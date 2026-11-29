@@ -133,6 +133,8 @@ docker compose up -d --build
 | `POT_PROVIDER_URL` | | — (set in compose) | URL of the bgutil PO token provider sidecar. |
 | `YTDLP_PLAYER_CLIENTS` | | `visionos,tv_simply,ios,android_vr,mweb` | YouTube player clients to resolve streams with, best first. Change this if playback starts 403ing (see below). |
 | `JUICEWRLD_API_BASE` | | `https://juicewrldapi.com` | Base URL of the Juice WRLD API, for pointing at a mirror. |
+| `AUDIO_BUFFER_SECONDS` | | `8` | How far ahead of playback to read, so a mid-track reconnect isn't heard (see below). `0` disables it. |
+| `AUDIO_PREBUFFER_SECONDS` | | `2` | How much audio to have in hand before a track starts. |
 
 ### How yt-dlp is kept working 24/7
 YouTube frequently changes its player in ways that break older yt-dlp releases, so the bot:
@@ -158,6 +160,27 @@ warning, so newer names are safe to put first.
 To find which clients work from your host, force each in turn and fetch the URL it
 returns — whichever gives `206` is playable, and `403` means that client is restricted
 for you.
+
+### If audio slows down and then speeds back up
+That is a stream reconnect, not a CPU problem. googlevideo drops long-lived
+connections, and FFmpeg says so in the logs:
+
+```
+[tls] IO error: Connection reset by peer
+[https] Will reconnect at 1916928 in 0 second(s), error=Connection reset by peer.
+```
+
+discord.py reads 20ms of audio at a time straight off FFmpeg's stdout pipe, so that
+pipe — 64 KiB, about a third of a second — used to be the only cushion. A reconnect
+drained it, the read blocked, and then playback raced: packets are paced against a
+fixed clock, so once the loop is behind it stops sleeping until it has caught up.
+Measured over a real pipe, a 1.2-second reconnect gave **0.17x playback followed by
+5.47x**.
+
+Playback now reads `AUDIO_BUFFER_SECONDS` ahead on its own thread, which covers a
+reconnect without a gap. If the buffer does run dry, it hands back silence rather
+than blocking — a short silence stays in time, where a blocked read does not, and
+the late audio still plays. Set `AUDIO_BUFFER_SECONDS=0` to rule the buffer out.
 
 ### When streams fail anyway
 A broken stream is detected from FFmpeg's exit status and retried once from a fresh
