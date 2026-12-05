@@ -7,8 +7,10 @@ discord.py[voice]>=2.7,<3
 davey>=0.1.6,<0.2
 yt-dlp[default]
 # yt-dlp plugin that fetches PO tokens from the bgutil provider sidecar, keeping
-# YouTube playback working headlessly without cookies (see docker-compose.yml).
-bgutil-ytdlp-pot-provider
+# YouTube playback working headlessly without cookies (see docker-compose.yaml).
+# Pinned to the same version as the bgutil-provider image tag in
+# docker-compose.yaml - bump both together.
+bgutil-ytdlp-pot-provider==2.0.2
 python-dotenv>=1.0
 spotipy>=2.23
 aiosqlite>=0.19

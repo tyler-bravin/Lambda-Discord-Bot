@@ -37,7 +37,9 @@ services:
 
   # Generates YouTube PO tokens for yt-dlp (bgutil-ytdlp-pot-provider plugin).
   bgutil-provider:
-    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    # Pinned to match the bgutil-ytdlp-pot-provider version in requirements.txt;
+    # bump both together.
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
     restart: unless-stopped
     # Give it a moment to shut down cleanly instead of being killed at once.
     stop_grace_period: 10s

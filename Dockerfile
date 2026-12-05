@@ -24,16 +24,27 @@ RUN apt-get update \
 COPY --from=ffmpeg /ffmpeg /ffprobe /usr/local/bin/
 COPY --from=deno /deno /usr/local/bin/deno
 
+# The bot runs as an unprivileged "app" user (entrypoint.sh drops to it).
+# Dependencies live in a venv that user owns, so the runtime yt-dlp self-update
+# can still pip install without needing root.
+RUN groupadd --system app \
+    && useradd --system --gid app --home-dir /home/app --create-home app \
+    && python -m venv /opt/venv \
+    && chown -R app:app /opt/venv
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:$PATH
+
 WORKDIR /app
 
 # Dependencies are installed before the source is copied so this layer stays
 # cached; editing the bot's code then rebuilds in seconds.
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY --chown=app:app requirements.txt .
+RUN su app -s /bin/sh -c "pip install --no-cache-dir -r requirements.txt"
 
+# Source is root-owned and read-only to the bot; only /data and the venv are writable.
 COPY . .
 
-RUN mkdir -p /data
+RUN mkdir -p /data && chown app:app /data
 VOLUME ["/data"]
 
 # Optional TaskBoard web dashboard (only serves traffic when WEB_ENABLED=1).
